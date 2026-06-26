@@ -1,0 +1,29 @@
+Agent Health & Disconnection Auto-Alerter
+Copyright (c) NeetroX — https://neetrox.com
+
+FREE-USE LICENSE (Lead Magnet Edition)
+
+You are granted a free, worldwide, non-exclusive license to use, install,
+modify, and adapt this n8n workflow and its accompanying documentation for
+your own personal or commercial operations, including using it to monitor
+your own and your clients' infrastructure.
+
+YOU MAY:
+  - Use it in production, for your business or your clients.
+  - Modify and extend it however you like.
+  - Share the original, unmodified package with attribution to NeetroX.
+
+YOU MAY NOT:
+  - Sell, resell, sublicense, or redistribute this package (modified or not)
+    as a paid product, template, or course without written permission.
+  - Remove NeetroX attribution from the original files when redistributing.
+
+NO WARRANTY:
+  This package is provided "AS IS", without warranty of any kind, express or
+  implied. It interacts with security-monitoring infrastructure; always test
+  in a non-production environment first. NeetroX is not liable for any missed
+  alerts, downtime, data loss, or damages arising from its use. You are
+  responsible for validating its behavior in your environment.
+
+Built by NeetroX — production SOC & MSP automations.
+https://neetrox.com

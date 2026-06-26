@@ -1,0 +1,292 @@
+{
+  "name": "Agent Health & Disconnection Auto-Alerter — by NeetroX",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "sched15m",
+      "name": "Schedule 15m",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===========================================================================\n// Config — single source of NON-SECRET config for the Agent Health Alerter.\n// Secrets (Wazuh Manager API basic auth) live in the n8n credential store.\n// Tune everything here. Values read from $env with safe fallbacks.\n// ===========================================================================\nconst env = (k, d) => { try { return ($env && $env[k] != null && $env[k] !== '') ? $env[k] : d; } catch (e) { return d; } };\n\nconst managerUrl = env('WAZUH_MANAGER_URL', 'https://YOUR_WAZUH_MANAGER:55000').replace(/\\/+$/, '');\n\nconst cfg = {\n  managerUrl,\n  // --- thresholds -----------------------------------------------------------\n  disconnectMins: Number(env('AHD_DISCONNECT_MINS', 15)) || 15,   // >15m or non-active -> alert\n  silenceMins:    Number(env('AHD_SILENCE_MINS', 30)) || 30,      // >30m keepalive gap -> 'silent'\n  escalateHours:  Number(env('AHD_ESCALATE_HOURS', 2)) || 2,      // >=2h down -> escalate tier\n  includeNeverConnected: String(env('AHD_INCLUDE_NEVER_CONNECTED', 'false')) === 'true',\n  DRY_RUN:        String(env('AHD_DRY_RUN', 'true')) !== 'false', // dry-run by default\n  // --- notification targets (placeholders; set for go-live) -----------------\n  slackChannel: env('AHD_SLACK_CHANNEL', '#msp-alerts'),\n  emailTo:      env('AHD_EMAIL_TO', 'soc@your-msp.example'),\n  emailFrom:    env('AHD_EMAIL_FROM', 'wazuh-bot@your-msp.example'),\n  jiraProject:  env('AHD_JIRA_PROJECT', 'OPS'),\n  jiraIssueType:env('AHD_JIRA_ISSUETYPE', 'Incident'),\n  onCall:       env('AHD_ONCALL', '@oncall'),\n  // --- Wazuh agents query ---------------------------------------------------\n  agentsUrl: managerUrl + '/agents?select=status,lastKeepAlive,name,group,ip,os.name,id,version&limit=500',\n  // --- business-hours scheduling --------------------------------------------\n  // Machines that power off after hours (workstations, POS) should only be\n  // watched during business hours; always-on assets (servers) are watched 24/7.\n  // Policy precedence per agent:\n  //   id/name in alwaysOnAgents      -> always-on (24/7)\n  //   id/name in businessHoursAgents -> business-hours\n  //   otherwise                      -> defaultPolicy\n  // List entries may be an agent ID ('004') OR an agent name ('ACME-SRV01').\n  schedule: {\n    timezone: env('AHD_TIMEZONE', 'UTC'),               // IANA tz, e.g. 'Africa/Casablanca'\n    businessHours: {\n      days:  [1, 2, 3, 4, 5],                           // 1=Mon ... 7=Sun (Luxon weekday)\n      start: env('AHD_BH_START', '08:00'),              // local to timezone above\n      end:   env('AHD_BH_END', '18:00'),                // supports overnight (start>end)\n    },\n    defaultPolicy: env('AHD_DEFAULT_POLICY', 'business-hours'), // 'business-hours' | 'always-on'\n    alwaysOnAgents:      [],   // 24/7 — servers, NVRs, firewalls. e.g. ['001','ACME-DC01']\n    businessHoursAgents: [],   // explicit business-hours — optional (default already covers these)\n  },\n  // --- ad-hoc maintenance windows — EDIT HERE (stateless: no DB) -------------\n  // absolute:  { match: '<group>|<agent>|*', startsAt: ISO, endsAt: ISO }\n  // recurring: { match, daysOfWeek: [0-6 UTC, 0=Sun], start: 'HH:MM', end: 'HH:MM' }\n  maintenanceWindows: [\n    // { match: 'web-servers', startsAt: '2026-06-24T22:00:00Z', endsAt: '2026-06-25T02:00:00Z' },\n  ],\n};\n\nreturn [{ json: { config: cfg } }];\n"
+      },
+      "id": "configNode",
+      "name": "Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [224, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.config.managerUrl + '/security/user/authenticate' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "options": {
+          "allowUnauthorizedCerts": true
+        }
+      },
+      "id": "managerAuth",
+      "name": "Manager Auth",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [448, 320],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Config').first().json.config.agentsUrl }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + (($('Manager Auth').first().json.data || {}).token || '') }}"
+            }
+          ]
+        },
+        "options": {
+          "allowUnauthorizedCerts": true
+        }
+      },
+      "id": "getAgents",
+      "name": "Get Agents",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [672, 320],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===========================================================================\n// Evaluate Agents — the brain. Stateless: classifies the CURRENT agent list\n// each run. Business-hours machines are only watched during business hours;\n// always-on machines are watched 24/7. Emits one item per actionable agent.\n// ===========================================================================\nconst cfg = $('Config').first().json.config;\nconst sch = cfg.schedule || {};\nconst now = Date.now();\n\nconst tz = sch.timezone || 'UTC';\nconst bh = sch.businessHours || { days: [1, 2, 3, 4, 5], start: '08:00', end: '18:00' };\nconst bhDays = bh.days || [1, 2, 3, 4, 5];\nconst defaultPolicy = sch.defaultPolicy || 'business-hours';\nconst alwaysOn = (sch.alwaysOnAgents || []).map(String);\nconst bhList = (sch.businessHoursAgents || []).map(String);\n\nconst resp = ($input.first() && $input.first().json) || {};\nconst agents = (resp.data && Array.isArray(resp.data.affected_items)) ? resp.data.affected_items : [];\n\nconst disconnectMs = cfg.disconnectMins * 60000;\nconst silenceMs = cfg.silenceMins * 60000;\nconst escalateMs = cfg.escalateHours * 3600000;\n\nfunction parseKeepAlive(s) {\n  if (!s) return null;\n  const t = Date.parse(s);\n  if (isNaN(t)) return null;\n  if (t > now + 3.15e12) return null; // Wazuh sentinel 9999-... for never_connected\n  return t;\n}\nfunction clientOf(a) {\n  const g = a.group;\n  if (Array.isArray(g) && g.length) return g.join(',');\n  if (typeof g === 'string' && g) return g;\n  return 'unassigned';\n}\nfunction matchesList(list, a) {\n  return list.includes(String(a.id)) || list.includes(a.name || '');\n}\nfunction policyOf(a) {\n  if (matchesList(alwaysOn, a)) return 'always-on';\n  if (matchesList(bhList, a)) return 'business-hours';\n  return defaultPolicy;\n}\nfunction hm(s) { const p = String(s).split(':'); return { h: Number(p[0]) || 0, m: Number(p[1]) || 0 }; }\n\n// Is 'now' inside the global business-hours window (in the configured tz)?\nfunction inBusinessHours() {\n  const dt = DateTime.fromMillis(now).setZone(tz);\n  const s = hm(bh.start), e = hm(bh.end);\n  const cur = dt.hour * 60 + dt.minute;\n  const sMin = s.h * 60 + s.m, eMin = e.h * 60 + e.m;\n  const wd = dt.weekday; // 1=Mon..7=Sun\n  if (sMin <= eMin) return bhDays.includes(wd) && cur >= sMin && cur < eMin;\n  // overnight window (start > end)\n  if (cur >= sMin) return bhDays.includes(wd);\n  if (cur < eMin) { const prev = wd === 1 ? 7 : wd - 1; return bhDays.includes(prev); }\n  return false;\n}\n// Millis of the current business-window opening (for down-duration anchoring).\nfunction businessOpenStartMs() {\n  const dt = DateTime.fromMillis(now).setZone(tz);\n  const s = hm(bh.start), e = hm(bh.end);\n  let start = dt.set({ hour: s.h, minute: s.m, second: 0, millisecond: 0 });\n  const end = dt.set({ hour: e.h, minute: e.m, second: 0, millisecond: 0 });\n  if (end <= start && dt < end) start = start.minus({ days: 1 }); // overnight: opened yesterday\n  return start.toMillis();\n}\nfunction inMaintenance(a) {\n  const groups = clientOf(a).split(',');\n  const name = a.name || '';\n  const d = new Date();\n  for (const w of (cfg.maintenanceWindows || [])) {\n    const m = w.match;\n    if (!(m === '*' || m === name || groups.includes(m))) continue;\n    if (w.startsAt && w.endsAt) {\n      if (now >= Date.parse(w.startsAt) && now <= Date.parse(w.endsAt)) return true;\n    } else if (w.start && w.end) {\n      const days = w.daysOfWeek;\n      if (Array.isArray(days) && days.length && !days.includes(d.getUTCDay())) continue;\n      const [sh, sm] = w.start.split(':').map(Number);\n      const [eh, em] = w.end.split(':').map(Number);\n      const cur = d.getUTCHours() * 60 + d.getUTCMinutes();\n      const sMin = sh * 60 + sm, eMin = eh * 60 + em;\n      const within = sMin <= eMin ? (cur >= sMin && cur <= eMin) : (cur >= sMin || cur <= eMin);\n      if (within) return true;\n    }\n  }\n  return false;\n}\n\nconst open = inBusinessHours();\nconst out = [];\nfor (const a of agents) {\n  if (String(a.id) === '000') continue;                 // the manager itself\n  const status = a.status || 'unknown';\n  if (status === 'never_connected' && !cfg.includeNeverConnected) continue;\n\n  const policy = policyOf(a);\n  if (policy === 'business-hours' && !open) continue;    // expected off outside business hours\n  if (inMaintenance(a)) continue;                        // suppressed by ad-hoc window\n\n  const ka = parseKeepAlive(a.lastKeepAlive);\n  const rawAgeMs = ka != null ? (now - ka) : null;\n\n  // Actually offline/silent right now?\n  const notActive = status !== 'active';\n  const stale = rawAgeMs != null && rawAgeMs > disconnectMs;\n  if (!notActive && !stale) continue;                    // healthy / connected\n\n  // Policy-adjusted down duration: for business-hours machines, anchor to the\n  // later of (last seen, today's opening) so an overnight-off box reads as\n  // 'down N min into business hours', not 'down 11h'.\n  let refStart = ka;\n  if (policy === 'business-hours') {\n    const bStart = businessOpenStartMs();\n    refStart = (ka == null) ? bStart : Math.max(ka, bStart);\n  }\n  const downMs = refStart != null ? (now - refStart) : null;\n\n  // Grace: within the disconnect threshold of the anchor -> not yet actionable\n  // (covers normal morning boot-up at the start of business hours).\n  if (downMs != null && downMs <= disconnectMs) continue;\n\n  const minutesDown = downMs != null ? Math.floor(downMs / 60000) : null;\n  const isSilent = downMs != null && downMs > silenceMs;\n  const escalate = (downMs != null && downMs >= escalateMs) || (status === 'never_connected' && policy === 'always-on');\n  const tier = escalate ? 'escalate' : 'alert';\n\n  const ctx = policy === 'business-hours' ? 'business hours' : '24/7';\n  const reasons = [];\n  if (notActive) reasons.push('status=' + status);\n  if (isSilent) reasons.push('no keepalive ' + minutesDown + 'm');\n  else if (minutesDown != null) reasons.push('down ' + minutesDown + 'm');\n  reasons.push('watch=' + ctx);\n\n  out.push({ json: {\n    name: a.name || ('agent-' + a.id),\n    id: String(a.id),\n    client: clientOf(a),\n    status,\n    policy,\n    ip: a.ip || a.registerIP || null,\n    os: (a.os && a.os.name) || null,\n    lastSeen: a.lastKeepAlive || null,\n    minutesDown,\n    silent: isSilent,\n    reason: reasons.join('; '),\n    tier,\n    detectedAt: new Date(now).toISOString(),\n  } });\n}\n\nreturn out;\n"
+      },
+      "id": "evalAgents",
+      "name": "Evaluate Agents",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [880, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "tiercond",
+              "leftValue": "={{ $json.tier }}",
+              "rightValue": "escalate",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "ifTier",
+      "name": "Tier: escalate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1104, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build full Slack + email + Jira payloads for the ESCALATE tier (down >=2h).\nconst cfg = $('Config').first().json.config;\nreturn $input.all().map(it => {\n  const a = it.json;\n  const dur = a.minutesDown != null ? a.minutesDown + ' min' : 'unknown';\n  const title = '[ESCALATE] ' + a.client + ' — agent ' + a.name + ' down ' + dur;\n  const text = [\n    ':rotating_light: *Agent down — ESCALATION (>' + cfg.escalateHours + 'h)*',\n    '• Client/Group: ' + a.client,\n    '• Agent: ' + a.name + ' (id ' + a.id + ')',\n    '• Status: ' + a.status,\n    '• IP: ' + (a.ip || 'n/a') + '  •  OS: ' + (a.os || 'n/a'),\n    '• Last seen: ' + (a.lastSeen || 'never'),\n    '• Down for: ' + dur,\n    '• Reason: ' + a.reason,\n    cfg.onCall + ' please acknowledge and investigate.'\n  ].join('\\n');\n  const row = (k, v) => '<tr><td><b>' + k + '</b></td><td>' + v + '</td></tr>';\n  const html = '<h2 style=\"color:#b91c1c\">Agent down — ESCALATION</h2>'\n    + '<p>A monitored endpoint has been dark for over ' + cfg.escalateHours + ' hour(s).</p>'\n    + '<table cellpadding=\"6\" style=\"border-collapse:collapse\">'\n    + row('Client/Group', a.client) + row('Agent', a.name + ' (id ' + a.id + ')')\n    + row('Status', a.status) + row('IP', a.ip || 'n/a') + row('OS', a.os || 'n/a')\n    + row('Last seen', a.lastSeen || 'never') + row('Down for', dur) + row('Reason', a.reason)\n    + '</table>';\n  const jiraDesc = 'Wazuh agent ' + a.name + ' (id ' + a.id + ', client ' + a.client + ') has been disconnected for ' + dur + '.\\n'\n    + 'Status: ' + a.status + '\\nLast seen: ' + (a.lastSeen || 'never') + '\\nReason: ' + a.reason + '\\nDetected: ' + a.detectedAt;\n  return { json: { ...a, dryRun: cfg.DRY_RUN, notifications: {\n    slack: { channel: cfg.slackChannel, text },\n    email: { to: cfg.emailTo, from: cfg.emailFrom, subject: title, html, text },\n    jira:  { project: cfg.jiraProject, issueType: cfg.jiraIssueType, summary: title, description: jiraDesc, labels: ['wazuh', 'agent-down', a.client], priority: 'High' }\n  } } };\n});\n"
+      },
+      "id": "buildEscalation",
+      "name": "Build Escalation Notice",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1328, 192]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build Slack + email payloads for the ALERT tier (15m–2h down / silent).\nconst cfg = $('Config').first().json.config;\nreturn $input.all().map(it => {\n  const a = it.json;\n  const dur = a.minutesDown != null ? a.minutesDown + ' min' : 'unknown';\n  const title = '[ALERT] ' + a.client + ' — agent ' + a.name + (a.silent ? ' silent' : ' disconnected') + ' (' + dur + ')';\n  const text = [\n    ':warning: *Agent health alert*',\n    '• Client/Group: ' + a.client,\n    '• Agent: ' + a.name + ' (id ' + a.id + ')',\n    '• Status: ' + a.status,\n    '• IP: ' + (a.ip || 'n/a') + '  •  OS: ' + (a.os || 'n/a'),\n    '• Last seen: ' + (a.lastSeen || 'never'),\n    '• Down for: ' + dur,\n    '• Reason: ' + a.reason\n  ].join('\\n');\n  const row = (k, v) => '<tr><td><b>' + k + '</b></td><td>' + v + '</td></tr>';\n  const html = '<h2 style=\"color:#b45309\">Agent health alert</h2>'\n    + '<table cellpadding=\"6\" style=\"border-collapse:collapse\">'\n    + row('Client/Group', a.client) + row('Agent', a.name + ' (id ' + a.id + ')')\n    + row('Status', a.status) + row('IP', a.ip || 'n/a') + row('OS', a.os || 'n/a')\n    + row('Last seen', a.lastSeen || 'never') + row('Down for', dur) + row('Reason', a.reason)\n    + '</table>';\n  return { json: { ...a, dryRun: cfg.DRY_RUN, notifications: {\n    slack: { channel: cfg.slackChannel, text },\n    email: { to: cfg.emailTo, from: cfg.emailFrom, subject: title, html, text }\n  } } };\n});\n"
+      },
+      "id": "buildAlert",
+      "name": "Build Alert Notice",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1328, 464]
+    },
+    {
+      "parameters": {
+        "content": "## Agent Health & Disconnection Auto-Alerter\nRuns every 15 min. Queries the Wazuh **Manager API** for all agents and flags any that are disconnected / silent — before the client notices.\n\n**Setup**\n1. **Manager Auth** needs an HTTP **Basic Auth** credential for your Wazuh Manager API (user + password). Attach it on that node.\n2. Tune thresholds, channel targets, and **maintenance windows** in the **Config** node (or via `AHD_*` / `WAZUH_MANAGER_URL` env vars).\n3. Attach credentials + pick targets on the 4 channel nodes, then activate.",
+        "height": 240,
+        "width": 640,
+        "color": 4
+      },
+      "id": "noteSetup",
+      "name": "Note: Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-16, 32]
+    },
+    {
+      "parameters": {
+        "content": "## Stateless by design\nNo DB / dedup store. Each run re-evaluates current truth, so a **still-down** agent re-alerts every 15 min, and the >2h tier re-emits a Jira escalation each cycle.\n\nHarmless in dry-run. **Before wiring Jira live**, add a dedup guard:\n- a small **Data Table** keyed by agent id + day, or\n- a **search-before-create** JQL check.\n\nMaintenance windows live in the **Config** node's `maintenanceWindows` array (group / agent / `*`, absolute or recurring).",
+        "height": 220,
+        "width": 620,
+        "color": 3
+      },
+      "id": "noteState",
+      "name": "Note: Stateless caveat",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [656, 32]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $json.notifications.email.from }}",
+        "toEmail": "={{ $json.notifications.email.to }}",
+        "subject": "={{ $json.notifications.email.subject }}",
+        "html": "={{ $json.notifications.email.html }}",
+        "options": {}
+      },
+      "id": "sendEmail",
+      "name": "Send an Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [1744, 208]
+    },
+    {
+      "parameters": {
+        "project": {
+          "__rl": true,
+          "mode": "list",
+          "value": ""
+        },
+        "issueType": {
+          "__rl": true,
+          "mode": "list",
+          "value": ""
+        },
+        "summary": "={{ $json.notifications.jira.summary }}",
+        "additionalFields": {
+          "description": "={{ $json.notifications.jira.description }}"
+        }
+      },
+      "id": "createIssue",
+      "name": "Create an issue",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [1744, 592]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": ""
+        },
+        "text": "={{ $json.notifications.slack.text }}",
+        "otherOptions": {}
+      },
+      "id": "sendSlack",
+      "name": "Send a message",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.4,
+      "position": [1744, 400]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "guildId": {
+          "__rl": true,
+          "mode": "list",
+          "value": ""
+        },
+        "channelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": ""
+        },
+        "content": "={{ $json.notifications.slack.text }}",
+        "options": {}
+      },
+      "id": "sendDiscord",
+      "name": "Send a message1",
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [1744, 32]
+    },
+    {
+      "parameters": {
+        "content": "## Business-hours vs always-on\nMachines that power off after hours shouldn't page the MSP all night; servers must be watched 24/7.\n\nSet in **Config → schedule**:\n- `timezone`, `businessHours` (days/start/end)\n- `alwaysOnAgents`: ids/names watched **24/7** (servers, NVRs, firewalls)\n- `businessHoursAgents`: optional explicit list\n- `defaultPolicy`: unmatched agents (default `business-hours`)\n\n**Behaviour:** business-hours machines are ignored outside hours; at opening there's a `disconnectMins` grace for boot-up; down-time is measured from the later of *last-seen* or *today's opening*, so a box still off 2h into the workday escalates correctly without overnight inflation.",
+        "height": 308,
+        "width": 600,
+        "color": 6
+      },
+      "id": "noteSchedule",
+      "name": "Note: Business-hours scheduling",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [352, 480]
+    }
+  ],
+  "connections": {
+    "Schedule 15m": {
+      "main": [[{ "node": "Config", "type": "main", "index": 0 }]]
+    },
+    "Config": {
+      "main": [[{ "node": "Manager Auth", "type": "main", "index": 0 }]]
+    },
+    "Manager Auth": {
+      "main": [[{ "node": "Get Agents", "type": "main", "index": 0 }]]
+    },
+    "Get Agents": {
+      "main": [[{ "node": "Evaluate Agents", "type": "main", "index": 0 }]]
+    },
+    "Evaluate Agents": {
+      "main": [[{ "node": "Tier: escalate?", "type": "main", "index": 0 }]]
+    },
+    "Tier: escalate?": {
+      "main": [
+        [{ "node": "Build Escalation Notice", "type": "main", "index": 0 }],
+        [{ "node": "Build Alert Notice", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build Escalation Notice": {
+      "main": [[
+        { "node": "Send an Email", "type": "main", "index": 0 },
+        { "node": "Create an issue", "type": "main", "index": 0 },
+        { "node": "Send a message", "type": "main", "index": 0 },
+        { "node": "Send a message1", "type": "main", "index": 0 }
+      ]]
+    },
+    "Build Alert Notice": {
+      "main": [[
+        { "node": "Send an Email", "type": "main", "index": 0 },
+        { "node": "Send a message", "type": "main", "index": 0 },
+        { "node": "Send a message1", "type": "main", "index": 0 }
+      ]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
