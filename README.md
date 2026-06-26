@@ -70,7 +70,7 @@ neetrox-agent-health-alerter/
 
 ## Like this? There's more.
 
-This is a free lead magnet from **NeetroX** — we build production SOC & MSP automations (Wazuh SOAR, phishing triage, alert noise reduction, multi-tenant dashboards).
+We build production SOC & MSP automations For Small and Midsize Companies.
 
 🔗 **[neetrox.com](https://neetrox.com)**
 
